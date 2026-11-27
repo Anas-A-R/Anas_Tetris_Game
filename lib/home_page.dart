@@ -2,9 +2,32 @@ import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:tetris_game/game_board.dart';
+import 'package:tetris_game/services/high_score_service.dart';
+import 'package:tetris_game/services/sound_service.dart';
 
-class HomePage extends StatelessWidget {
-  const HomePage({super.key});
+class HomePage extends StatefulWidget {
+  const HomePage({super.key, required this.highScores, required this.sounds});
+
+  final HighScoreService highScores;
+  final SoundService sounds;
+
+  @override
+  State<HomePage> createState() => _HomePageState();
+}
+
+class _HomePageState extends State<HomePage> {
+  Future<void> _startGame() async {
+    await Navigator.push(
+      context,
+      MaterialPageRoute<void>(
+        builder:
+            (_) =>
+                GameBoard(highScores: widget.highScores, sounds: widget.sounds),
+      ),
+    );
+    // Rebuild so the best score reflects the game that just ended.
+    if (mounted) setState(() {});
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -18,10 +41,6 @@ class HomePage extends StatelessWidget {
               end: Alignment.bottomRight,
               colors: [Colors.purple, Colors.blue, Colors.green, Colors.amber],
             ),
-            image: DecorationImage(
-              image: AssetImage("assets/images/bg2.jpg"),
-              fit: BoxFit.cover,
-            ),
           ),
           child: Container(
             width: double.infinity,
@@ -33,7 +52,7 @@ class HomePage extends StatelessWidget {
                 Padding(
                   padding: const EdgeInsets.only(top: 100),
                   child: Text(
-                    "Flutter Tetris Game",
+                    "Tetris Game",
                     textAlign: TextAlign.center,
                     style: GoogleFonts.orbitron(
                       fontSize: 44,
@@ -49,19 +68,21 @@ class HomePage extends StatelessWidget {
                   context,
                   icon1: Icons.person_outline,
                   icon2: Icons.computer,
-                  onPressed: () {
-                    Navigator.push(
-                      context,
-                      MaterialPageRoute(builder: (_) => const GameBoard()),
-                    );
-                  },
+                  onPressed: _startGame,
                 ),
 
-                const SizedBox(),
+                Text(
+                  'Best: ${widget.highScores.best}',
+                  style: GoogleFonts.orbitron(
+                    fontSize: 22,
+                    fontWeight: FontWeight.bold,
+                    color: Colors.white,
+                  ),
+                ),
 
                 // Footer text with breathing animation
                 Text(
-                  "Built With Flutter\nBy Anas",
+                  "Developed By Anas",
                   textAlign: TextAlign.center,
                   style: GoogleFonts.poppins(
                     fontSize: 18,
@@ -91,7 +112,7 @@ class HomePage extends StatelessWidget {
           height: 80,
           width: 260,
           decoration: BoxDecoration(
-            color: Colors.white.withOpacity(0.1),
+            color: Colors.white.withValues(alpha: 0.1),
             borderRadius: BorderRadius.circular(20),
             border: Border.all(color: Colors.amber, width: 4),
           ),

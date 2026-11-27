@@ -1,330 +1,188 @@
-// ignore_for_file: deprecated_member_use
-
 import 'dart:async';
-// import 'dart:nativewrappers/_internal/vm/lib/math_patch.dart';
-import 'dart:math' as m;
+
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter_animate/flutter_animate.dart';
+import 'package:flutter/services.dart';
 import 'package:google_fonts/google_fonts.dart';
-import 'package:tetris_game/piece.dart';
+import 'package:tetris_game/game/board_cell.dart';
+import 'package:tetris_game/game/tetris_engine.dart';
 import 'package:tetris_game/pixel.dart';
+import 'package:tetris_game/services/high_score_service.dart';
+import 'package:tetris_game/services/sound_service.dart';
 import 'package:tetris_game/values.dart';
-import 'package:tetris_game/values.dart' as val;
+import 'package:tetris_game/widgets/game_over_panel.dart';
+import 'package:tetris_game/widgets/piece_preview.dart';
 
-/*
-
-This is 2 by 2 grid with null represeting empty space.
-A non empty space will have the color to represent the landed pieces
-
-*/
-
-//create game board
-List<List<Tetromino?>> gameBoard = List.generate(
-  columnLength,
-  (i) => List.generate(rowLenght, (j) => null),
-);
+const Duration _lineFlashDuration = Duration(milliseconds: 180);
+const double _swipeDropVelocity = 900;
+const double _swipeHoldVelocity = -900;
+const Color _emptyCellColor = Color(0xCC9E9E9E);
+const double _ghostTintAlpha = 0.35;
+const double _controlButtonSize = 48;
+const double _controlIconSize = 28;
+const double _controlRadius = 12;
+const double _controlBorderWidth = 2;
+const double _hudFontSize = 16;
+const double _pausedOpacity = 0.4;
 
 class GameBoard extends StatefulWidget {
-  const GameBoard({super.key});
+  const GameBoard({
+    super.key,
+    required this.highScores,
+    required this.sounds,
+    this.engine,
+  });
+
+  final HighScoreService highScores;
+  final SoundService sounds;
+
+  /// Injectable for tests; a fresh engine is created when null.
+  final TetrisEngine? engine;
 
   @override
   State<GameBoard> createState() => _GameBoardState();
 }
 
-class _GameBoardState extends State<GameBoard> {
-  var currentPiece = Piece(type: Tetromino.I);
-  int currentScore = 0;
-  bool gameOver = false;
-  bool isPaused = false;
-
-  Timer? gameTimer; // Added to manage game loop timer
+class _GameBoardState extends State<GameBoard> with WidgetsBindingObserver {
+  late final TetrisEngine _engine = widget.engine ?? TetrisEngine();
+  Timer? _gravityTimer;
+  Set<int> _flashRows = <int>{};
+  bool _isPaused = false;
+  bool _isNewBest = false;
+  double _dragDx = 0;
 
   @override
   void initState() {
-    startGame();
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _scheduleGravity();
   }
 
-  startGame() {
-    currentPiece.initPiece();
-    Duration frameRefrehsRate = Duration(milliseconds: 800);
-    gameLoop(frameRefrehsRate);
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _gravityTimer?.cancel();
+    super.dispose();
   }
 
-  void pauseGame() {
-    if (!isPaused && !gameOver) {
-      setState(() {
-        isPaused = true;
-        gameTimer?.cancel(); // Cancel the game loop timer
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed) _pause();
+  }
+
+  bool get _isRunning => !_isPaused && !_engine.isGameOver;
+
+  void _scheduleGravity() {
+    _gravityTimer?.cancel();
+    if (!_isRunning) return;
+    _gravityTimer = Timer(_engine.tickInterval, () {
+      final int levelBefore = _engine.level;
+      _handleOutcome(_engine.tick(), levelBefore: levelBefore);
+    });
+  }
+
+  /// Applies the result of a gravity step or hard drop, then keeps the loop going.
+  void _handleOutcome(StepOutcome outcome, {int? levelBefore}) {
+    if (!mounted) return;
+    final List<int> cleared = _engine.lastClearedRows;
+    setState(() => _flashRows = cleared.toSet());
+    if (outcome == StepOutcome.gameOver) {
+      _gravityTimer?.cancel();
+      HapticFeedback.vibrate();
+      widget.sounds.play(GameSound.gameOver);
+      _saveScore();
+      return;
+    }
+    if (cleared.isNotEmpty) {
+      HapticFeedback.heavyImpact();
+      final bool leveledUp = levelBefore != null && _engine.level > levelBefore;
+      widget.sounds.play(leveledUp ? GameSound.levelUp : GameSound.lineClear);
+      _gravityTimer?.cancel();
+      _gravityTimer = Timer(_lineFlashDuration, () {
+        if (!mounted) return;
+        setState(() => _flashRows = <int>{});
+        _scheduleGravity();
       });
+      return;
+    }
+    _scheduleGravity();
+  }
+
+  Future<void> _saveScore() async {
+    try {
+      final bool isNewBest = await widget.highScores.submit(_engine.score);
+      if (mounted) setState(() => _isNewBest = isNewBest);
+    } on StateError catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('Could not save score: $error')));
     }
   }
 
-  void resumeGame() {
-    if (isPaused && !gameOver) {
-      setState(() {
-        isPaused = false;
-        Duration frameRefrehsRate = Duration(milliseconds: 800);
-        gameLoop(frameRefrehsRate); // Restart the game loop
-      });
+  void _act(bool Function() action, GameSound sound) {
+    if (!_isRunning) return;
+    if (!action()) return;
+    HapticFeedback.selectionClick();
+    widget.sounds.play(sound);
+    setState(() {});
+  }
+
+  void _hardDrop() {
+    if (!_isRunning) return;
+    HapticFeedback.mediumImpact();
+    widget.sounds.play(GameSound.drop);
+    _gravityTimer?.cancel();
+    final int levelBefore = _engine.level;
+    _handleOutcome(_engine.hardDrop(), levelBefore: levelBefore);
+  }
+
+  Future<void> _toggleMute() async {
+    try {
+      await widget.sounds.setMuted(!widget.sounds.isMuted);
+      if (mounted) setState(() {});
+    } on StateError catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(error.message)));
     }
   }
 
-  void dropPieceToBottom() {
+  void _pause() {
+    if (!_isRunning) return;
+    _gravityTimer?.cancel();
+    setState(() => _isPaused = true);
+  }
+
+  void _resume() {
+    setState(() => _isPaused = false);
+    _scheduleGravity();
+  }
+
+  void _restart() {
+    _engine.reset();
     setState(() {
-      while (!checkCollision(val.Direction.down)) {
-        currentPiece.movePiece(val.Direction.down);
-      }
-      checkLanding(); // Force landing when piece reaches bottom
+      _isPaused = false;
+      _isNewBest = false;
+      _flashRows = <int>{};
     });
+    _scheduleGravity();
   }
 
-  gameLoop(Duration frameRate) {
-    gameTimer = Timer.periodic(frameRate, (timer) {
-      setState(() {
-        clearLines();
-        checkLanding();
-        if (isGameOver()) {
-          timer.cancel();
-          showGameDialog();
-        }
-        currentPiece.movePiece(val.Direction.down);
-      });
-    });
-  }
-
-  bool checkCollision(val.Direction direction) {
-    //check for collision in future position
-    //return true if there is collision
-    //return false if there is no collision
-
-    for (int i = 0; i < currentPiece.position.length; i++) {
-      int row = (currentPiece.position[i] / rowLenght).floor();
-      int col = currentPiece.position[i] % rowLenght;
-
-      if (direction == val.Direction.left) {
-        col -= 1;
-      } else if (direction == val.Direction.right) {
-        col += 1;
-      } else if (direction == val.Direction.down) {
-        row += 1;
-      }
-
-      // Check if the piece is out of bounds or collides with a landed piece
-      if (col < 0 || col >= rowLenght || row >= columnLength) {
-        return true;
-      }
-      // Check if the position is occupied on the game board
-      if (row >= 0 && col >= 0 && gameBoard[row][col] != null) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  void checkLanding() {
-    //if going down is occupied
-    if (checkCollision(val.Direction.down)) {
-      //mark position as occupied on game board
-      //loop through each position of current piece
-      for (int i = 0; i < currentPiece.position.length; i++) {
-        int row = (currentPiece.position[i] / rowLenght).floor();
-        int col = (currentPiece.position[i] % rowLenght).floor();
-        if (row >= 0 && col >= 0) {
-          gameBoard[row][col] = currentPiece.type;
-        }
-      }
-      //once landed, create a new piece
-      createNewPiece();
+  void _onDragUpdate(DragUpdateDetails details, double cellSize) {
+    _dragDx += details.delta.dx;
+    while (_dragDx.abs() >= cellSize) {
+      final bool movingRight = _dragDx > 0;
+      _act(movingRight ? _engine.moveRight : _engine.moveLeft, GameSound.move);
+      _dragDx -= movingRight ? cellSize : -cellSize;
     }
   }
 
-  void createNewPiece() {
-    //create a random object to create a random tetromino types
-    m.Random rand = m.Random();
-    //create a new piece with random type
-    Tetromino randomType =
-        Tetromino.values[rand.nextInt(Tetromino.values.length)];
-    currentPiece = Piece(type: randomType);
-    currentPiece.initPiece();
-    if (isGameOver()) {
-      gameOver = true;
-    }
-  }
-
-  void moveLeft() {
-    //make sure to check if move is valide before moving
-    if (!checkCollision(val.Direction.left)) {
-      setState(() => currentPiece.movePiece(val.Direction.left));
-    }
-  }
-
-  void moveRight() {
-    //make sure to check if move is valide before moving
-    if (!checkCollision(val.Direction.right)) {
-      setState(() => currentPiece.movePiece(val.Direction.right));
-    }
-  }
-
-  void rotatePiece() {
-    setState(() => currentPiece.rotatePiece());
-  }
-
-  void clearLines() {
-    //loop through each row of game board from bottom to top
-    for (int row = columnLength - 1; row >= 0; row--) {
-      //.init a var to check if a row is full
-      bool rowIsFull = true;
-      //check if row is full(all col in row are filled with pieces)
-      for (int col = 0; col < rowLenght; col++) {
-        //if there is an empty col, set rowIsFull to false and break the loop
-        if (gameBoard[row][col] == null) {
-          rowIsFull = false;
-          break;
-        }
-      }
-      //if row is full , clear the row and shift the row down
-      if (rowIsFull) {
-        //move all rows above the cleared row by one position
-        for (int r = row; r > 0; r--) {
-          //copy the above row to the current row
-          gameBoard[r] = List.from(gameBoard[r - 1]);
-        }
-        //set the top row to empty
-        gameBoard[0] = List.generate(row, (index) => null);
-        //increase the score
-        currentScore++;
-      }
-    }
-  }
-
-  bool isGameOver() {
-    //check if any col in top row is filled
-    for (int col = 0; col < rowLenght; col++) {
-      if (gameBoard[0][col] != null) {
-        return true;
-      }
-    }
-    //if top row is empty game is not over
-    return false;
-  }
-
-  Widget showGameDialog() {
-    return Scaffold(
-      backgroundColor: Colors.black.withOpacity(0.8),
-      body: Center(
-        child: Container(
-          padding: const EdgeInsets.all(20),
-          // height: 290,
-          width: 330,
-          decoration: BoxDecoration(
-            color: const Color.fromARGB(255, 57, 15, 64).withOpacity(0.9),
-            borderRadius: const BorderRadius.all(Radius.circular(20)),
-            border: Border.all(
-              color: const Color.fromARGB(255, 217, 0, 255),
-              width: 5,
-            ),
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const Icon(
-                Icons.face,
-                color: Colors.amber,
-                size: 70,
-              ).animate().scaleXY(duration: 600.ms, curve: Curves.bounceOut),
-              const SizedBox(height: 20),
-              Text(
-                isPaused ? 'Paused' : 'Game Over',
-                style: GoogleFonts.orbitron(
-                  fontSize: 35,
-                  fontWeight: FontWeight.bold,
-                  color: Colors.white,
-                  letterSpacing: 1,
-                ),
-              ).animate().fadeIn(duration: 400.ms).slideY(begin: -0.2),
-              const SizedBox(height: 20),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                children: [
-                  _buildDialogButton(
-                        Icons.home_outlined,
-                        const Color.fromARGB(255, 217, 0, 255),
-                        Colors.white,
-                        () {
-                          resetGame();
-                          Navigator.pop(context);
-                        },
-                      )
-                      .animate(delay: 300.ms)
-                      .scaleXY(
-                        begin: 0,
-                        duration: 400.ms,
-                        curve: Curves.easeOutBack,
-                      ),
-                  _buildDialogButton(
-                        isPaused ? Icons.play_arrow_outlined : Icons.refresh,
-                        const Color.fromARGB(255, 217, 0, 255),
-                        Colors.white,
-                        () {
-                          if (isPaused) {
-                            resumeGame();
-                          } else {
-                            setState(() {
-                              gameOver = false;
-                              resetGame();
-                            });
-                          }
-                        },
-                      )
-                      .animate(delay: 300.ms)
-                      .scaleXY(
-                        begin: 0,
-                        duration: 400.ms,
-                        curve: Curves.easeOutBack,
-                      ),
-                ],
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildDialogButton(
-    IconData icon,
-    Color backgroundColor,
-    Color borderColor,
-    VoidCallback onTap, [
-    bool isBoardButton = false,
-  ]) {
-    return GestureDetector(
-      onTap: onTap,
-      child: Container(
-        height: isBoardButton ? 40 : 60,
-        width: isBoardButton ? 40 : 60,
-        decoration: BoxDecoration(
-          color: backgroundColor,
-          borderRadius: BorderRadius.all(
-            Radius.circular(isBoardButton ? 10 : 15),
-          ),
-          border: Border.all(color: borderColor, width: isBoardButton ? 2 : 3),
-        ),
-        child: Icon(icon, color: Colors.white, size: isBoardButton ? 25 : 35),
-      ),
-    );
-  }
-
-  resetGame() {
-    gameBoard = List.generate(
-      columnLength,
-      (i) => List.generate(rowLenght, (j) => null),
-    );
-    gameOver = false;
-    currentScore = 0;
-    createNewPiece();
-    startGame();
+  void _onVerticalDragEnd(DragEndDetails details) {
+    final double velocity = details.primaryVelocity ?? 0;
+    if (velocity > _swipeDropVelocity) _hardDrop();
+    if (velocity < _swipeHoldVelocity) _act(_engine.hold, GameSound.hold);
   }
 
   @override
@@ -336,111 +194,209 @@ class _GameBoardState extends State<GameBoard> {
           children: [
             Column(
               children: [
-                SizedBox(height: 20),
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    Text(
-                      'Score: $currentScore',
-                      style: GoogleFonts.poppins(
-                        color: Colors.white,
-                        fontSize: 20,
-                        fontWeight: FontWeight.w900,
-                      ),
-                    ),
-
-                    // Added pause/resume button
-                    _buildDialogButton(
-                      Icons.pause,
-                      Colors.black,
-                      Colors.white,
-                      () {
-                        pauseGame();
-                        showGameDialog();
-                      },
-                      true,
-                    ),
-                  ],
-                ),
-                SizedBox(height: 10),
-                Expanded(
-                  child: GridView.builder(
-                    physics: NeverScrollableScrollPhysics(),
-                    gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                      crossAxisCount: rowLenght,
-                    ),
-                    itemCount: rowLenght * columnLength,
-                    itemBuilder: (context, index) {
-                      int row = (index / rowLenght).floor();
-                      int col = index % rowLenght;
-                      //current piece
-                      if (currentPiece.position.contains(index)) {
-                        return Pixel(
-                          color: currentPiece.color,
-                          text: index.toString(),
-                        );
-                      }
-                      //landed piece
-                      else if (gameBoard[row][col] != null) {
-                        final Tetromino? tetrominoType = gameBoard[row][col];
-                        return Pixel(
-                          color: tetrominoColor[tetrominoType]!,
-                          text: '',
-                        );
-                      } else {
-                        //blank piece
-                        return Pixel(
-                          color: Colors.grey.withOpacity(0.8),
-                          text: index.toString(),
-                        );
-                      }
-                    },
-                  ),
-                ),
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 10),
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                    children: [
-                      //left
-                      _buildDialogButton(
-                        Icons.keyboard_arrow_left_outlined,
-                        Colors.black,
-                        Colors.white,
-                        () => moveLeft(),
-                        true,
-                      ),
-                      //rotate
-                      _buildDialogButton(
-                        Icons.refresh_outlined,
-                        Colors.black,
-                        Colors.white,
-                        () => rotatePiece(),
-                        true,
-                      ),
-                      //down
-                      _buildDialogButton(
-                        Icons.keyboard_arrow_down_outlined,
-                        Colors.black,
-                        Colors.white,
-                        () => dropPieceToBottom(),
-                        true,
-                      ),
-                      //right
-                      _buildDialogButton(
-                        Icons.keyboard_arrow_right_outlined,
-                        Colors.black,
-                        Colors.white,
-                        () => moveRight(),
-                        true,
-                      ),
-                    ],
-                  ),
-                ),
+                _buildHud(),
+                _buildPreviews(),
+                Expanded(child: _buildBoard()),
+                _buildControls(),
               ],
             ),
-            if (gameOver || isPaused) showGameDialog(),
+            if (_engine.isGameOver || _isPaused) _buildOverlay(),
           ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildOverlay() {
+    final bool paused = _isPaused && !_engine.isGameOver;
+    return GameOverPanel(
+      title: paused ? 'Paused' : 'Game Over',
+      score: _engine.score,
+      best: widget.highScores.best,
+      level: _engine.level,
+      isNewBest: !paused && _isNewBest,
+      primaryIcon: paused ? Icons.play_arrow_outlined : Icons.refresh,
+      onPrimary: paused ? _resume : _restart,
+      onHome: () => Navigator.pop(context),
+    );
+  }
+
+  Widget _buildHud() {
+    final TextStyle style = GoogleFonts.poppins(
+      color: Colors.white,
+      fontSize: _hudFontSize,
+      fontWeight: FontWeight.w800,
+    );
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+      child: Row(
+        children: [
+          Expanded(child: Text('Score: ${_engine.score}', style: style)),
+          Text('Lv ${_engine.level}', style: style),
+          const SizedBox(width: 16),
+          Text('Lines ${_engine.linesCleared}', style: style),
+          const SizedBox(width: 12),
+          _ControlButton(
+            icon: widget.sounds.isMuted ? Icons.volume_off : Icons.volume_up,
+            tooltip: widget.sounds.isMuted ? 'Unmute' : 'Mute',
+            onTap: _toggleMute,
+          ),
+          const SizedBox(width: 8),
+          _ControlButton(icon: Icons.pause, tooltip: 'Pause', onTap: _pause),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildPreviews() {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+        children: [
+          GestureDetector(
+            onTap: () => _act(_engine.hold, GameSound.hold),
+            child: PiecePreview(label: 'HOLD', type: _engine.heldType),
+          ),
+          PiecePreview(label: 'NEXT', type: _engine.nextType),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildBoard() {
+    return Center(
+      child: AspectRatio(
+        aspectRatio: _engine.columns / _engine.rows,
+        child: LayoutBuilder(
+          builder: (BuildContext context, BoxConstraints constraints) {
+            final double cellSize = constraints.maxWidth / _engine.columns;
+            return GestureDetector(
+              // Cells are not hit-testable; accept touches anywhere on the board.
+              behavior: HitTestBehavior.opaque,
+              // Count drag distance from touch-down so no cell is lost to the slop.
+              dragStartBehavior: DragStartBehavior.down,
+              onTap: () => _act(_engine.rotate, GameSound.rotate),
+              onHorizontalDragStart: (_) => _dragDx = 0,
+              onHorizontalDragUpdate:
+                  (DragUpdateDetails d) => _onDragUpdate(d, cellSize),
+              onVerticalDragEnd: _onVerticalDragEnd,
+              child: Opacity(
+                opacity: _isRunning ? 1 : _pausedOpacity,
+                child: _buildGrid(),
+              ),
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  Widget _buildGrid() {
+    final Set<BoardCell> active = _engine.activeCells.toSet();
+    final Set<BoardCell> ghost = _engine.ghostCells.toSet();
+    return Column(
+      children: List<Widget>.generate(_engine.rows, (int row) {
+        return Expanded(
+          child: Row(
+            children: List<Widget>.generate(_engine.columns, (int col) {
+              return Expanded(
+                child: _buildCell(BoardCell(row, col), active, ghost),
+              );
+            }),
+          ),
+        );
+      }),
+    );
+  }
+
+  Widget _buildCell(
+    BoardCell cell,
+    Set<BoardCell> active,
+    Set<BoardCell> ghost,
+  ) {
+    if (_flashRows.contains(cell.row)) {
+      return const Pixel(color: Colors.white, style: PixelStyle.flash);
+    }
+    final Color pieceColor = tetrominoColor[_engine.currentType]!;
+    if (active.contains(cell)) return Pixel(color: pieceColor);
+    final Tetromino? landed = _engine.cellAt(cell.row, cell.col);
+    if (landed != null) return Pixel(color: tetrominoColor[landed]!);
+    if (ghost.contains(cell)) {
+      // Landing preview: a faint tint of the piece on the empty cell.
+      return Pixel(
+        color: Color.alphaBlend(
+          pieceColor.withValues(alpha: _ghostTintAlpha),
+          _emptyCellColor,
+        ),
+      );
+    }
+    return const Pixel(color: _emptyCellColor);
+  }
+
+  Widget _buildControls() {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 12),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+        children: [
+          _ControlButton(
+            icon: Icons.keyboard_arrow_left,
+            tooltip: 'Left',
+            onTap: () => _act(_engine.moveLeft, GameSound.move),
+          ),
+          _ControlButton(
+            icon: Icons.rotate_right,
+            tooltip: 'Rotate',
+            onTap: () => _act(_engine.rotate, GameSound.rotate),
+          ),
+          _ControlButton(
+            icon: Icons.keyboard_double_arrow_down,
+            tooltip: 'Drop',
+            onTap: _hardDrop,
+          ),
+          _ControlButton(
+            icon: Icons.swap_vert,
+            tooltip: 'Hold',
+            onTap: () => _act(_engine.hold, GameSound.hold),
+          ),
+          _ControlButton(
+            icon: Icons.keyboard_arrow_right,
+            tooltip: 'Right',
+            onTap: () => _act(_engine.moveRight, GameSound.move),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ControlButton extends StatelessWidget {
+  const _ControlButton({
+    required this.icon,
+    required this.tooltip,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String tooltip;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Tooltip(
+      message: tooltip,
+      child: GestureDetector(
+        onTap: onTap,
+        child: Container(
+          height: _controlButtonSize,
+          width: _controlButtonSize,
+          decoration: BoxDecoration(
+            color: Colors.black,
+            borderRadius: BorderRadius.circular(_controlRadius),
+            border: Border.all(color: Colors.white, width: _controlBorderWidth),
+          ),
+          child: Icon(icon, color: Colors.white, size: _controlIconSize),
         ),
       ),
     );

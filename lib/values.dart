@@ -2,11 +2,6 @@ import 'package:flutter/material.dart';
 
 enum Tetromino { L, J, I, O, S, Z, T }
 
-enum Direction { left, right, down }
-
-int rowLenght = 10;
-int columnLength = 15;
-
 const Map<Tetromino, Color> tetrominoColor = {
   Tetromino.L: Color.fromARGB(255, 239, 144, 0),
   Tetromino.J: Color.fromARGB(255, 12, 145, 254),
